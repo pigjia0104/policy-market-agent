@@ -73,7 +73,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> str:
 def _ensure_tools_registered():
     """导入工具模块，触发 @mcp.tool() 注册。在应用启动时调用一次。"""
     from app.mcp import akshare_tools as _  # noqa: F401
-    # from app.mcp import brave_tools as _  # #3 实现后取消注释
+    from app.mcp import brave_tools as _  # noqa: F401
 
 
 # 模块加载时自动注册
