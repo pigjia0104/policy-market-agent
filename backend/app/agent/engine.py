@@ -14,11 +14,11 @@ SSE 事件格式参见 CLAUDE.md 的 SSE 事件协议。
 from __future__ import annotations
 
 import asyncio
-import os
 from typing import Any, AsyncGenerator
 
 import anthropic
 
+from app.agent.formatter import format_tool_result
 from app.agent.prompts import get_system_prompt
 from app.core.config import settings
 from app.mcp.server import call_tool, get_anthropic_tools
@@ -177,7 +177,7 @@ async def run_agent(
             *[_exec_tool(b) for b in tool_use_blocks]
         )
 
-        # 发送工具结果事件 + 构建 tool_result 消息
+        # 发送工具结果事件 + 可视化事件 + 构建 tool_result 消息
         tool_result_blocks: list[dict[str, Any]] = []
         for tr in tool_results:
             yield {
@@ -186,6 +186,11 @@ async def run_agent(
                 "content": tr["result"],
                 "success": tr["success"],
             }
+            # 尝试转换为 chart/table 可视化事件
+            viz_event = format_tool_result(tr["name"], tr["result"])
+            if viz_event is not None:
+                yield viz_event
+
             tool_result_blocks.append({
                 "type": "tool_result",
                 "tool_use_id": tr["tool_use_id"],
