@@ -43,7 +43,9 @@ def _brave_search(query: str, count: int = 8, freshness: str | None = None) -> s
     }
 
     try:
-        resp = httpx.get(_BRAVE_ENDPOINT, params=params, headers=headers, timeout=15)
+        transport = httpx.HTTPTransport(retries=2)
+        with httpx.Client(transport=transport) as client:
+            resp = client.get(_BRAVE_ENDPOINT, params=params, headers=headers, timeout=25)
         resp.raise_for_status()
         data = resp.json()
     except httpx.HTTPStatusError as e:
