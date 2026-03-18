@@ -7,6 +7,7 @@ AKShare 金融数据工具 — 通过 FastMCP 注册
 """
 
 import json
+import time
 from datetime import datetime, timedelta
 
 import akshare as ak
@@ -34,6 +35,24 @@ def _fuzzy_match(name: str, candidates: list[str], top_k: int = 8) -> list[str]:
     return matched[:top_k] if matched else candidates[:top_k]
 
 
+def _retry_call(fn, retries: int = 2, delay: float = 1.0):
+    """对容易断连的东财接口做简单重试。"""
+    last_err = None
+    for i in range(retries + 1):
+        try:
+            return fn()
+        except (ConnectionError, OSError, Exception) as e:
+            last_err = e
+            # 只对网络类错误重试
+            err_str = str(e).lower()
+            if any(kw in err_str for kw in ["connection", "timeout", "remote", "reset", "aborted"]):
+                if i < retries:
+                    time.sleep(delay)
+                    continue
+            raise
+    raise last_err  # type: ignore
+
+
 # ── 股价 / K 线 ────────────────────────────────────
 
 
@@ -49,10 +68,10 @@ def get_stock_price(symbol: str, days: int = 30) -> str:
     try:
         end = datetime.today().strftime("%Y%m%d")
         start = (datetime.today() - timedelta(days=days)).strftime("%Y%m%d")
-        df = ak.stock_zh_a_hist(
+        df = _retry_call(lambda: ak.stock_zh_a_hist(
             symbol=symbol, period="daily",
             start_date=start, end_date=end, adjust="qfq",
-        )
+        ))
         if df is None or df.empty:
             return f"未找到股票 {symbol} 的行情数据，请确认代码是否正确"
         df = df[["日期", "开盘", "收盘", "最高", "最低", "成交量", "涨跌幅"]]
@@ -66,17 +85,39 @@ def get_stock_price(symbol: str, days: int = 30) -> str:
 
 @mcp.tool()
 def get_stock_fundamental(symbol: str) -> str:
-    """获取个股基本面指标（PE、PB、ROE 等），返回最近 4 个季度的数据。
-    用于评估一只股票的估值水平和盈利能力。
+    """获取个股基本面估值指标（PE-TTM、PB、总市值等）。
+    用于评估一只股票的估值水平。
 
     Args:
         symbol: 6位股票代码，如 "600036"
     """
     try:
-        df = ak.stock_a_lg_indicator(symbol=symbol)
-        if df is None or df.empty:
-            return f"未找到股票 {symbol} 的基本面数据"
-        return _df_to_json(df.tail(4), max_rows=4)
+        indicators = {"总市值": "亿元", "市盈率(TTM)": "", "市净率": ""}
+        results = {}
+        for ind, unit in indicators.items():
+            try:
+                df = _retry_call(lambda i=ind: ak.stock_zh_valuation_baidu(symbol=symbol, indicator=i))
+                if df is not None and not df.empty:
+                    val = df.iloc[-1]["value"]
+                    results[ind] = f"{val}{unit}" if unit else val
+            except Exception:
+                continue
+
+        if not results:
+            return f"未找到股票 {symbol} 的基本面数据，请确认代码是否正确"
+
+        # 补充个股基本信息
+        try:
+            info_df = _retry_call(lambda: ak.stock_individual_info_em(symbol=symbol))
+            if info_df is not None and not info_df.empty:
+                for _, row in info_df.iterrows():
+                    key = str(row["item"]).strip()
+                    if key in ("行业", "股票简称", "上市时间", "总股本", "流通股"):
+                        results[key] = row["value"]
+        except Exception:
+            pass
+
+        return json.dumps(results, ensure_ascii=False, default=str)
     except Exception as e:
         return f"获取基本面失败（{symbol}）：{e}"
 
@@ -93,7 +134,7 @@ def get_industry_stocks(industry: str) -> str:
         industry: 行业名称，如 "光伏设备"、"半导体"、"白酒"
     """
     try:
-        df = ak.stock_board_industry_cons_em(symbol=industry)
+        df = _retry_call(lambda: ak.stock_board_industry_cons_em(symbol=industry))
         if df is None or df.empty:
             raise ValueError("空结果")
         cols = [c for c in ["代码", "名称", "最新价", "涨跌幅"] if c in df.columns]
@@ -105,7 +146,7 @@ def get_industry_stocks(industry: str) -> str:
 def _fallback_industry_names(industry: str) -> str:
     """行业名称匹配失败时，返回候选名称供 Agent 重新调用。"""
     try:
-        all_df = ak.stock_board_industry_name_em()
+        all_df = _retry_call(lambda: ak.stock_board_industry_name_em())
         all_names = all_df["板块名称"].tolist()
         candidates = _fuzzy_match(industry, all_names)
         return (
@@ -127,7 +168,7 @@ def get_industry_fund_flow(days: int = 5) -> str:
     try:
         period_map = {1: "今日", 3: "3日", 5: "5日", 10: "10日"}
         period = period_map.get(days, "5日")
-        df = ak.stock_sector_fund_flow_rank(indicator=period)
+        df = _retry_call(lambda: ak.stock_sector_fund_flow_rank(indicator=period))
         if df is None or df.empty:
             return "获取资金流向数据为空"
         return _df_to_json(df.head(20))
@@ -148,7 +189,7 @@ def get_concept_stocks(concept: str) -> str:
         concept: 概念名称，如 "光伏概念"、"新能源汽车"、"国产芯片"
     """
     try:
-        df = ak.stock_board_concept_cons_em(symbol=concept)
+        df = _retry_call(lambda: ak.stock_board_concept_cons_em(symbol=concept))
         if df is None or df.empty:
             raise ValueError("空结果")
         cols = [c for c in ["代码", "名称", "最新价", "涨跌幅"] if c in df.columns]
@@ -160,7 +201,7 @@ def get_concept_stocks(concept: str) -> str:
 def _fallback_concept_names(concept: str) -> str:
     """概念名称匹配失败时，返回候选名称供 Agent 重新调用。"""
     try:
-        all_df = ak.stock_board_concept_name_em()
+        all_df = _retry_call(lambda: ak.stock_board_concept_name_em())
         all_names = all_df["板块名称"].tolist()
         candidates = _fuzzy_match(concept, all_names)
         return (
@@ -194,7 +235,7 @@ def get_macro_indicator(indicator: str) -> str:
         key = next((k for k in indicator_map if k in indicator), None)
         if key is None:
             return f"不支持的指标 '{indicator}'，支持：{list(indicator_map.keys())}"
-        df = indicator_map[key]()
+        df = _retry_call(indicator_map[key])
         return _df_to_json(df, max_rows=12)
     except Exception as e:
         return f"获取宏观数据失败（{indicator}）：{e}"
@@ -212,7 +253,7 @@ def get_stock_news(symbol: str) -> str:
         symbol: 6位股票代码，如 "600036"
     """
     try:
-        df = ak.stock_news_em(symbol=symbol)
+        df = _retry_call(lambda: ak.stock_news_em(symbol=symbol))
         if df is None or df.empty:
             return f"未找到股票 {symbol} 的新闻"
         df = df[["发布时间", "新闻标题", "新闻内容"]].head(10).copy()
@@ -240,10 +281,10 @@ def compare_stock_performance(symbols: list[str], days: int = 30) -> str:
         results = []
         for sym in symbols[:6]:
             try:
-                df = ak.stock_zh_a_hist(
-                    symbol=sym, period="daily",
+                df = _retry_call(lambda s=sym: ak.stock_zh_a_hist(
+                    symbol=s, period="daily",
                     start_date=start, end_date=end, adjust="qfq",
-                )
+                ))
                 if df is None or df.empty:
                     continue
                 first_close = float(df["收盘"].iloc[0])

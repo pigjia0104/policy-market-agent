@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     # Brave Search
     BRAVE_API_KEY: str = ""
 
+    # HTTP 代理（Brave Search 等外网请求用）
+    HTTP_PROXY: str = ""
+
     # 数据库
     DATABASE_URL: str = "postgresql+asyncpg://user:pass@localhost:5432/policy_agent"
 

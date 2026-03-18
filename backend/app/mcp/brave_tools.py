@@ -42,10 +42,14 @@ def _brave_search(query: str, count: int = 8, freshness: str | None = None) -> s
         "X-Subscription-Token": settings.BRAVE_API_KEY,
     }
 
+    # 代理配置（国内访问 Brave API 需要）
+    proxy = settings.HTTP_PROXY or None
+
     try:
-        transport = httpx.HTTPTransport(retries=2)
-        with httpx.Client(transport=transport) as client:
-            resp = client.get(_BRAVE_ENDPOINT, params=params, headers=headers, timeout=25)
+        resp = httpx.get(
+            _BRAVE_ENDPOINT, params=params, headers=headers,
+            timeout=30, proxy=proxy,
+        )
         resp.raise_for_status()
         data = resp.json()
     except httpx.HTTPStatusError as e:
