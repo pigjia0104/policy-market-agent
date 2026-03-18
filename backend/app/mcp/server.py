@@ -12,17 +12,9 @@ FastMCP 工具注册入口 + Anthropic SDK 桥接
 from __future__ import annotations
 
 import asyncio
-import logging
 from typing import Any
 
 from fastmcp import FastMCP
-
-logger = logging.getLogger(__name__)
-
-# ── 工具调用配置 ──────────────────────────────────
-TOOL_TIMEOUT = 30  # 单个工具调用最大秒数
-TOOL_MAX_RETRIES = 2  # 最大重试次数（含首次）
-RETRY_DELAY = 1.0  # 重试间隔秒数
 
 # ── FastMCP 实例（全局单例）──────────────────────────
 mcp = FastMCP("policy-market-agent")
@@ -58,40 +50,34 @@ async def get_anthropic_tools() -> list[dict[str, Any]]:
     return result
 
 
+TOOL_TIMEOUT = 60  # 单个工具最大执行时间（秒）
+
+
 async def call_tool(name: str, arguments: dict[str, Any]) -> str:
     """
     按名称执行工具，返回纯文本结果。
 
-    带超时保护（30s）和自动重试（最多 2 次）。
     Agent 引擎收到 Claude 的 tool_use 后调用此函数。
     FastMCP 会自动将同步工具放到线程池执行，不阻塞事件循环。
+    加 60s 超时保护，防止单个工具卡死拖垮整个请求。
     """
-    last_error = ""
-    for attempt in range(TOOL_MAX_RETRIES):
-        try:
-            tool_result = await asyncio.wait_for(
-                mcp.call_tool(name, arguments),
-                timeout=TOOL_TIMEOUT,
-            )
-            # ToolResult.content 是 ContentBlock 列表，提取文本
-            parts = []
-            for block in tool_result.content:
-                if hasattr(block, "text"):
-                    parts.append(block.text)
-                else:
-                    parts.append(str(block))
-            return "\n".join(parts) if parts else "工具执行完成，无返回内容"
-        except asyncio.TimeoutError:
-            last_error = f"工具 {name} 执行超时（>{TOOL_TIMEOUT}s）"
-            logger.warning(f"{last_error}，第 {attempt + 1}/{TOOL_MAX_RETRIES} 次")
-        except Exception as e:
-            last_error = f"工具 {name} 执行失败：{e}"
-            logger.warning(f"{last_error}，第 {attempt + 1}/{TOOL_MAX_RETRIES} 次")
-        # 重试前短暂等待
-        if attempt < TOOL_MAX_RETRIES - 1:
-            await asyncio.sleep(RETRY_DELAY)
-
-    return last_error
+    try:
+        tool_result = await asyncio.wait_for(
+            mcp.call_tool(name, arguments),
+            timeout=TOOL_TIMEOUT,
+        )
+        # ToolResult.content 是 ContentBlock 列表，提取文本
+        parts = []
+        for block in tool_result.content:
+            if hasattr(block, "text"):
+                parts.append(block.text)
+            else:
+                parts.append(str(block))
+        return "\n".join(parts) if parts else "工具执行完成，无返回内容"
+    except asyncio.TimeoutError:
+        return f"工具 {name} 执行超时（{TOOL_TIMEOUT}s），请稍后重试"
+    except Exception as e:
+        return f"工具 {name} 执行失败：{e}"
 
 
 def _ensure_tools_registered():

@@ -35,20 +35,17 @@ def _fuzzy_match(name: str, candidates: list[str], top_k: int = 8) -> list[str]:
     return matched[:top_k] if matched else candidates[:top_k]
 
 
-def _retry_call(fn, retries: int = 2, delay: float = 1.0):
-    """对容易断连的东财接口做简单重试。"""
+def _retry_call(fn, retries: int = 3, delay: float = 2.0):
+    """对容易断连的东财接口做自动重试。"""
     last_err = None
     for i in range(retries + 1):
         try:
             return fn()
-        except (ConnectionError, OSError, Exception) as e:
+        except Exception as e:
             last_err = e
-            # 只对网络类错误重试
-            err_str = str(e).lower()
-            if any(kw in err_str for kw in ["connection", "timeout", "remote", "reset", "aborted"]):
-                if i < retries:
-                    time.sleep(delay)
-                    continue
+            if i < retries:
+                time.sleep(delay)
+                continue
             raise
     raise last_err  # type: ignore
 
