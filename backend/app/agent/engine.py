@@ -14,6 +14,8 @@ SSE 事件格式参见 CLAUDE.md 的 SSE 事件协议。
 from __future__ import annotations
 
 import asyncio
+import json
+import uuid
 from typing import Any, AsyncGenerator
 
 import anthropic
@@ -81,10 +83,10 @@ async def run_agent(
 
     # 完整推理日志（存入 Message.full_log）
     full_log: list[dict[str, Any]] = []
+    all_text_parts: list[str] = []  # 跨轮次累积最终文本
 
     for turn in range(MAX_TURNS):
         # ── 流式调用 Claude ──────────────────────────
-        text_parts: list[str] = []
         tool_use_blocks: list[dict[str, Any]] = []
         current_tool_use: dict[str, Any] | None = None
         input_json_parts: list[str] = []
@@ -114,7 +116,7 @@ async def run_agent(
                     if delta.type == "thinking_delta":
                         yield {"type": "thinking", "content": delta.thinking}
                     elif delta.type == "text_delta":
-                        text_parts.append(delta.text)
+                        all_text_parts.append(delta.text)
                         yield {"type": "text", "delta": delta.text}
                     elif delta.type == "input_json_delta":
                         input_json_parts.append(delta.partial_json)
@@ -122,7 +124,6 @@ async def run_agent(
                 elif event.type == "content_block_stop":
                     if current_tool_use is not None:
                         # 拼接完整的 input JSON
-                        import json
                         raw_json = "".join(input_json_parts)
                         try:
                             current_tool_use["input"] = json.loads(raw_json) if raw_json else {}
@@ -139,11 +140,18 @@ async def run_agent(
             # 获取完整响应
             response = await stream.get_final_message()
 
-        # 记录日志
+        # 记录日志（将 SDK 对象转为可序列化的 dict）
+        content_log = []
+        for block in response.content:
+            if hasattr(block, "model_dump"):
+                content_log.append(block.model_dump())
+            else:
+                content_log.append(str(block))
+
         full_log.append({
             "turn": turn,
             "role": "assistant",
-            "content": response.content,
+            "content": content_log,
             "stop_reason": response.stop_reason,
             "usage": {
                 "input_tokens": response.usage.input_tokens,
@@ -210,10 +218,11 @@ async def run_agent(
         })
 
     # ── 完成 ────────────────────────────────────────
-    final_text = "".join(text_parts)
+    final_text = "".join(all_text_parts)
 
     yield {
         "type": "done",
+        "message_id": str(uuid.uuid4()),
         "full_text": final_text,
         "full_log": full_log,
         "output_mode": output_mode,

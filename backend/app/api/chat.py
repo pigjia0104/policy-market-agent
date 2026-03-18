@@ -47,9 +47,11 @@ async def _event_generator(
     """将 engine 的事件 dict 转为 SSE data 行。"""
     try:
         async for event in run_agent(message, history):
+            # full_log 仅供服务端持久化，不发给前端
+            sse_event = {k: v for k, v in event.items() if k != "full_log"}
             yield {
                 "event": event.get("type", "message"),
-                "data": json.dumps(event, ensure_ascii=False, default=str),
+                "data": json.dumps(sse_event, ensure_ascii=False, default=str),
             }
     except Exception as e:
         yield {
