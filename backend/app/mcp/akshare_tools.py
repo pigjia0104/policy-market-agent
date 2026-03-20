@@ -7,7 +7,6 @@ AKShare 金融数据工具 — 通过 FastMCP 注册
 """
 
 import json
-import time
 from datetime import datetime, timedelta
 
 import akshare as ak
@@ -23,7 +22,6 @@ def _df_to_json(df: pd.DataFrame, max_rows: int = 20) -> str:
     if df is None or df.empty:
         return "无数据"
     df = df.head(max_rows).copy()
-    # datetime 列转字符串，避免 JSON 序列化报错
     for col in df.select_dtypes(include=["datetime64[ns]", "datetimetz"]).columns:
         df[col] = df[col].astype(str)
     return df.to_json(orient="records", force_ascii=False)
@@ -35,19 +33,132 @@ def _fuzzy_match(name: str, candidates: list[str], top_k: int = 8) -> list[str]:
     return matched[:top_k] if matched else candidates[:top_k]
 
 
-def _retry_call(fn, retries: int = 3, delay: float = 2.0):
-    """对容易断连的东财接口做自动重试。"""
-    last_err = None
-    for i in range(retries + 1):
-        try:
-            return fn()
-        except Exception as e:
-            last_err = e
-            if i < retries:
-                time.sleep(delay)
-                continue
-            raise
-    raise last_err  # type: ignore
+# ── 大盘指数实时行情 ─────────────────────────────────
+
+
+@mcp.tool()
+def get_index_realtime() -> str:
+    """获取主要大盘指数的实时行情（涨跌幅、点位、成交量）。
+    用于判断大盘整体走势，是政策市场分析的第一步。
+
+    返回：上证指数、沪深300、创业板指、科创50、上证50、深证成指
+    """
+    try:
+        df = ak.stock_zh_index_spot_sina()
+        # 常见宽基指数
+        targets = {
+            "上证指数": "sh000001",
+            "深证成指": "sz399001",
+            "沪深300": "sh000300",
+            "创业板指": "sz399006",
+            "科创50": "sh000688",
+            "上证50": "sh000016",
+        }
+        rows = []
+        for name, code in targets.items():
+            row = df[df["代码"] == code]
+            if not row.empty:
+                r = row.iloc[0]
+                rows.append({
+                    "名称": name,
+                    "最新价": float(r["最新价"]),
+                    "涨跌幅(%)": round(float(r["涨跌幅"]), 2),
+                    "涨跌额": round(float(r["涨跌额"]), 2),
+                    "成交量(手)": int(r["成交量"]) if pd.notna(r.get("成交量")) else 0,
+                    "成交额(元)": int(r["成交额"]) if pd.notna(r.get("成交额")) else 0,
+                })
+        if not rows:
+            return "未能获取大盘指数实时数据"
+        return json.dumps(rows, ensure_ascii=False)
+    except Exception as e:
+        return f"获取大盘指数实时行情失败：{e}"
+
+
+# ── 指数历史行情 ────────────────────────────────────
+
+
+@mcp.tool()
+def get_index_price(symbol: str = "上证指数", days: int = 30) -> str:
+    """获取 A 股主要指数的历史日K数据（开盘/收盘/最高/最低/涨跌幅）。
+    用于分析大盘或行业指数的历史走势，判断趋势方向。
+
+    Args:
+        symbol: 指数名称，默认 "上证指数"。常用可选：
+                "上证指数"、"沪深300"、"创业板指"、"科创50"、
+                "上证50"、"深证成指"、"中小100"、"中证500"、
+                "中证1000"、"中证2000"
+        days: 查询最近 N 个交易日，默认 30
+    """
+    # 名称 → 东财代码（不用市场前缀）
+    code_map = {
+        "上证指数": "000001",
+        "深证成指": "399001",
+        "沪深300": "000300",
+        "创业板指": "399006",
+        "科创50": "000688",
+        "上证50": "000016",
+        "中小100": "399005",
+        "中证500": "000905",
+        "中证1000": "000852",
+        "中证2000": "399301",
+    }
+    code = code_map.get(symbol)
+    if code is None:
+        return f"不支持的指数 '{symbol}'，可选：{list(code_map.keys())}"
+
+    try:
+        end = datetime.today().strftime("%Y%m%d")
+        start = (datetime.today() - timedelta(days=days)).strftime("%Y%m%d")
+        df = ak.index_zh_a_hist(symbol=code, period="daily", start_date=start, end_date=end)
+        if df is None or df.empty:
+            return f"未找到指数 {symbol} 的历史数据"
+        cols = ["日期", "开盘", "收盘", "最高", "最低", "成交量", "成交额", "涨跌幅", "涨跌额"]
+        available = [c for c in cols if c in df.columns]
+        return _df_to_json(df[available])
+    except Exception as e:
+        return f"获取指数历史行情失败（{symbol}）：{e}"
+
+
+# ── 市场总貌 ────────────────────────────────────────
+
+
+@mcp.tool()
+def get_market_overview() -> str:
+    """获取沪深两市整体市场概况（涨跌停数、成交量、涨跌股票比例）。
+    用于判断市场情绪温度，辅助政策影响分析。
+
+    返回：上证所 + 深证所合计的涨跌停数量、今日成交额等
+    """
+    try:
+        sse = ak.stock_sse_summary()
+        szse = ak.stock_szse_summary(date=datetime.today().strftime("%Y%m%d"))
+
+        def _extract(df, key, col="股票"):
+            try:
+                if df is None or df.empty:
+                    return "N/A"
+                row = df[df.iloc[:, 0] == key]
+                if row.empty:
+                    return "N/A"
+                return str(row.iloc[0][col])
+            except Exception:
+                return "N/A"
+
+        overview = {
+            "上证所": {
+                "上市公司数": _extract(sse, "上市公司"),
+                "股票数量": _extract(sse, "上市股票"),
+                "成交金额(万元)": _extract(sse, "成交金额"),
+                "平均市盈率": _extract(sse, "平均市盈率"),
+            },
+            "深证所": {
+                "上市公司数": _extract(szse, "股票", "数量"),
+                "成交金额(元)": _extract(szse, "股票", "成交金额"),
+            },
+        }
+        return json.dumps(overview, ensure_ascii=False, indent=2)
+    except Exception as e:
+        return f"获取市场总貌失败：{e}"
 
 
 # ── 股价 / K 线 ────────────────────────────────────
@@ -65,10 +176,10 @@ def get_stock_price(symbol: str, days: int = 30) -> str:
     try:
         end = datetime.today().strftime("%Y%m%d")
         start = (datetime.today() - timedelta(days=days)).strftime("%Y%m%d")
-        df = _retry_call(lambda: ak.stock_zh_a_hist(
+        df = ak.stock_zh_a_hist(
             symbol=symbol, period="daily",
             start_date=start, end_date=end, adjust="qfq",
-        ))
+        )
         if df is None or df.empty:
             return f"未找到股票 {symbol} 的行情数据，请确认代码是否正确"
         df = df[["日期", "开盘", "收盘", "最高", "最低", "成交量", "涨跌幅"]]
@@ -82,39 +193,18 @@ def get_stock_price(symbol: str, days: int = 30) -> str:
 
 @mcp.tool()
 def get_stock_fundamental(symbol: str) -> str:
-    """获取个股基本面估值指标（PE-TTM、PB、总市值等）。
-    用于评估一只股票的估值水平。
+    """获取个股基本面指标（PE、PB、ROE、营收、净利润等）。
+    用于评估一只股票的估值水平和盈利能力，是政策受益分析的核心数据。
 
     Args:
         symbol: 6位股票代码，如 "600036"
     """
     try:
-        indicators = {"总市值": "亿元", "市盈率(TTM)": "", "市净率": ""}
-        results = {}
-        for ind, unit in indicators.items():
-            try:
-                df = _retry_call(lambda i=ind: ak.stock_zh_valuation_baidu(symbol=symbol, indicator=i))
-                if df is not None and not df.empty:
-                    val = df.iloc[-1]["value"]
-                    results[ind] = f"{val}{unit}" if unit else val
-            except Exception:
-                continue
-
-        if not results:
-            return f"未找到股票 {symbol} 的基本面数据，请确认代码是否正确"
-
-        # 补充个股基本信息
-        try:
-            info_df = _retry_call(lambda: ak.stock_individual_info_em(symbol=symbol))
-            if info_df is not None and not info_df.empty:
-                for _, row in info_df.iterrows():
-                    key = str(row["item"]).strip()
-                    if key in ("行业", "股票简称", "上市时间", "总股本", "流通股"):
-                        results[key] = row["value"]
-        except Exception:
-            pass
-
-        return json.dumps(results, ensure_ascii=False, default=str)
+        df = ak.stock_a_indicator_lg(symbol=symbol)
+        if df is None or df.empty:
+            return f"未找到股票 {symbol} 的基本面数据"
+        # 取最新 4 个季度，限制返回行数
+        return _df_to_json(df.tail(4), max_rows=4)
     except Exception as e:
         return f"获取基本面失败（{symbol}）：{e}"
 
@@ -131,7 +221,7 @@ def get_industry_stocks(industry: str) -> str:
         industry: 行业名称，如 "光伏设备"、"半导体"、"白酒"
     """
     try:
-        df = _retry_call(lambda: ak.stock_board_industry_cons_em(symbol=industry))
+        df = ak.stock_board_industry_cons_em(symbol=industry)
         if df is None or df.empty:
             raise ValueError("空结果")
         cols = [c for c in ["代码", "名称", "最新价", "涨跌幅"] if c in df.columns]
@@ -143,7 +233,7 @@ def get_industry_stocks(industry: str) -> str:
 def _fallback_industry_names(industry: str) -> str:
     """行业名称匹配失败时，返回候选名称供 Agent 重新调用。"""
     try:
-        all_df = _retry_call(lambda: ak.stock_board_industry_name_em())
+        all_df = ak.stock_board_industry_name_em()
         all_names = all_df["板块名称"].tolist()
         candidates = _fuzzy_match(industry, all_names)
         return (
@@ -165,7 +255,7 @@ def get_industry_fund_flow(days: int = 5) -> str:
     try:
         period_map = {1: "今日", 3: "3日", 5: "5日", 10: "10日"}
         period = period_map.get(days, "5日")
-        df = _retry_call(lambda: ak.stock_sector_fund_flow_rank(indicator=period))
+        df = ak.stock_sector_fund_flow_rank(indicator=period)
         if df is None or df.empty:
             return "获取资金流向数据为空"
         return _df_to_json(df.head(20))
@@ -186,7 +276,7 @@ def get_concept_stocks(concept: str) -> str:
         concept: 概念名称，如 "光伏概念"、"新能源汽车"、"国产芯片"
     """
     try:
-        df = _retry_call(lambda: ak.stock_board_concept_cons_em(symbol=concept))
+        df = ak.stock_board_concept_cons_em(symbol=concept)
         if df is None or df.empty:
             raise ValueError("空结果")
         cols = [c for c in ["代码", "名称", "最新价", "涨跌幅"] if c in df.columns]
@@ -198,7 +288,7 @@ def get_concept_stocks(concept: str) -> str:
 def _fallback_concept_names(concept: str) -> str:
     """概念名称匹配失败时，返回候选名称供 Agent 重新调用。"""
     try:
-        all_df = _retry_call(lambda: ak.stock_board_concept_name_em())
+        all_df = ak.stock_board_concept_name_em()
         all_names = all_df["板块名称"].tolist()
         candidates = _fuzzy_match(concept, all_names)
         return (
@@ -217,22 +307,35 @@ def get_macro_indicator(indicator: str) -> str:
     """获取中国宏观经济指标历史数据。
     用于分析政策出台的宏观经济背景（经济是否过热/下行、通胀水平等）。
 
-    Args:
-        indicator: 指标名称，支持 "PMI"（制造业PMI）、"CPI"（居民消费价格）、
-                   "社融"（社会融资规模）、"GDP"（国内生产总值）、"LPR"（贷款利率）
+    支持以下指标：
+      - "PMI" / "制造业PMI" → 官方制造业PMI
+      - "财新PMI" / "CX_PMI" → 财新制造业PMI
+      - "CPI" → 居民消费价格指数（同比）
+      - "PPI" → 工业生产者出厂价格指数（同比）
+      - "社融" → 社会融资规模增量
+      - "GDP" → GDP年率
+      - "LPR" → 贷款市场报价利率
+      - "M2" → 货币供应量M2同比
+      - "出口" / "进口" / "贸易顺差" → 对外贸易数据
     """
     indicator_map = {
         "PMI": lambda: ak.macro_china_pmi_yearly(),
+        "财新PMI": lambda: ak.macro_china_cx_pmi_yearly(),
         "CPI": lambda: ak.macro_china_cpi_yearly(),
+        "PPI": lambda: ak.macro_china_ppi_yearly(),
         "社融": lambda: ak.macro_china_shrzgm(),
         "GDP": lambda: ak.macro_china_gdp_yearly(),
         "LPR": lambda: ak.macro_china_lpr(),
+        "M2": lambda: ak.macro_china_m2_yearly(),
+        "出口": lambda: ak.macro_china_exports_yoy(),
+        "进口": lambda: ak.macro_china_imports_yoy(),
+        "贸易顺差": lambda: ak.macro_china_trade_balance(),
     }
     try:
         key = next((k for k in indicator_map if k in indicator), None)
         if key is None:
             return f"不支持的指标 '{indicator}'，支持：{list(indicator_map.keys())}"
-        df = _retry_call(indicator_map[key])
+        df = indicator_map[key]()
         return _df_to_json(df, max_rows=12)
     except Exception as e:
         return f"获取宏观数据失败（{indicator}）：{e}"
@@ -250,7 +353,7 @@ def get_stock_news(symbol: str) -> str:
         symbol: 6位股票代码，如 "600036"
     """
     try:
-        df = _retry_call(lambda: ak.stock_news_em(symbol=symbol))
+        df = ak.stock_news_em(symbol=symbol)
         if df is None or df.empty:
             return f"未找到股票 {symbol} 的新闻"
         df = df[["发布时间", "新闻标题", "新闻内容"]].head(10).copy()
@@ -278,10 +381,10 @@ def compare_stock_performance(symbols: list[str], days: int = 30) -> str:
         results = []
         for sym in symbols[:6]:
             try:
-                df = _retry_call(lambda s=sym: ak.stock_zh_a_hist(
-                    symbol=s, period="daily",
+                df = ak.stock_zh_a_hist(
+                    symbol=sym, period="daily",
                     start_date=start, end_date=end, adjust="qfq",
-                ))
+                )
                 if df is None or df.empty:
                     continue
                 first_close = float(df["收盘"].iloc[0])
