@@ -7,6 +7,8 @@ AKShare 金融数据工具 — 通过 FastMCP 注册
 """
 
 import json
+import logging
+import threading
 import time
 from datetime import datetime, timedelta
 
@@ -14,6 +16,8 @@ import akshare as ak
 import pandas as pd
 
 from app.mcp.server import mcp
+
+logger = logging.getLogger(__name__)
 
 # ── 内部工具函数 ────────────────────────────────────
 
@@ -32,6 +36,97 @@ def _fuzzy_match(name: str, candidates: list[str], top_k: int = 8) -> list[str]:
     """模糊匹配：返回包含关键词的候选名称。"""
     matched = [c for c in candidates if name in c or c in name]
     return matched[:top_k] if matched else candidates[:top_k]
+
+
+# ── 东财接口保护：全局速率限制 + TTL 缓存 + 自动重试 ──────
+
+
+class _RateLimiter:
+    """线程安全的全局速率限制器。
+    所有东财请求共享同一把锁，保证任意两次请求间隔 >= min_interval 秒。
+    """
+
+    def __init__(self, min_interval: float = 0.6):
+        self._lock = threading.Lock()
+        self._last_call = 0.0
+        self._min_interval = min_interval
+
+    def wait(self):
+        with self._lock:
+            now = time.time()
+            elapsed = now - self._last_call
+            if elapsed < self._min_interval:
+                time.sleep(self._min_interval - elapsed)
+            self._last_call = time.time()
+
+
+_em_limiter = _RateLimiter(min_interval=0.6)
+
+
+class _TTLCache:
+    """线程安全的 TTL 缓存，按 key 存储任意值。"""
+
+    def __init__(self):
+        self._store = {}  # key -> (value, expire_ts)
+        self._lock = threading.Lock()
+
+    def get(self, key: str):
+        with self._lock:
+            entry = self._store.get(key)
+            if entry and time.time() < entry[1]:
+                return entry[0]
+            return None
+
+    def set(self, key: str, value, ttl: float):
+        with self._lock:
+            self._store[key] = (value, time.time() + ttl)
+
+
+_em_cache = _TTLCache()
+
+# 缓存 TTL 常量（秒）
+_TTL_BOARD_NAMES = 3600    # 行业/概念名称列表：1 小时
+_TTL_BOARD_STOCKS = 1800   # 行业/概念成分股：30 分钟
+_TTL_FUND_FLOW = 300       # 资金流向数据：5 分钟
+_TTL_NEWS = 180            # 个股新闻：3 分钟
+
+
+def _call_em(fn, *args, cache_key: str = None, ttl: float = 0, max_retries: int = 2, **kwargs):
+    """调用东财接口的统一入口：限流 → 缓存 → 重试。
+
+    Args:
+        fn: akshare 函数
+        cache_key: 缓存键，None 则不缓存
+        ttl: 缓存有效期（秒）
+        max_retries: 最大重试次数
+    """
+    # 1. 查缓存
+    if cache_key:
+        cached = _em_cache.get(cache_key)
+        if cached is not None:
+            logger.debug("东财缓存命中: %s", cache_key)
+            return cached
+
+    # 2. 限流 + 重试
+    last_err = None
+    for attempt in range(max_retries + 1):
+        try:
+            _em_limiter.wait()
+            result = fn(*args, **kwargs)
+            # 3. 写缓存
+            if cache_key and ttl > 0 and result is not None:
+                _em_cache.set(cache_key, result, ttl)
+            return result
+        except Exception as e:
+            last_err = e
+            if attempt < max_retries:
+                backoff = (attempt + 1) * 1.5
+                logger.warning(
+                    "东财接口重试 %d/%d (%s): %s, 等待 %.1fs",
+                    attempt + 1, max_retries, fn.__name__, e, backoff,
+                )
+                time.sleep(backoff)
+    raise last_err
 
 
 # ── 指数实时行情缓存（模块级，跨调用复用，5 分钟有效期）──
@@ -419,7 +514,12 @@ def get_industry_stocks(industry: str) -> str:
         industry: 行业名称，如 "光伏设备"、"半导体"、"白酒"
     """
     try:
-        df = ak.stock_board_industry_cons_em(symbol=industry)
+        df = _call_em(
+            ak.stock_board_industry_cons_em,
+            symbol=industry,
+            cache_key=f"ind_stocks:{industry}",
+            ttl=_TTL_BOARD_STOCKS,
+        )
         if df is None or df.empty:
             raise ValueError("空结果")
         cols = [c for c in ["代码", "名称", "最新价", "涨跌幅"] if c in df.columns]
@@ -431,7 +531,11 @@ def get_industry_stocks(industry: str) -> str:
 def _fallback_industry_names(industry: str) -> str:
     """行业名称匹配失败时，返回候选名称供 Agent 重新调用。"""
     try:
-        all_df = ak.stock_board_industry_name_em()
+        all_df = _call_em(
+            ak.stock_board_industry_name_em,
+            cache_key="ind_names",
+            ttl=_TTL_BOARD_NAMES,
+        )
         all_names = all_df["板块名称"].tolist()
         candidates = _fuzzy_match(industry, all_names)
         return (
@@ -443,22 +547,166 @@ def _fallback_industry_names(industry: str) -> str:
 
 
 @mcp.tool()
-def get_industry_fund_flow(days: int = 5) -> str:
-    """获取全市场行业板块资金流向排行（主力净流入排序）。
-    用于判断当前市场资金流向哪些行业，辅助分析政策资金效应。
+def get_fund_flow(
+    mode: str = "industry",
+    days: int = 5,
+    sector: str = None,
+) -> str:
+    """获取市场/行业/概念/地域等多维度资金流向数据。
+    数据来源：东财，包含主力/超大单/大单/中单/小单净流入及净占比。
+
+    mode='market' 时获取大盘（沪深两市）历史资金流向；
+    mode='industry'/'concept'/'region' 时获取板块资金流排行。
 
     Args:
-        days: 统计周期，支持 1（今日）/ 3 / 5 / 10，默认 5
+        mode: 数据类型，默认 "industry"。可选：
+              "market"  — 大盘历史资金流（返回近120日）
+              "industry" — 行业资金流排行
+              "concept"  — 概念资金流排行
+              "region"  — 地域资金流排行
+        days: 统计周期（仅 industry/concept/region 模式），支持 1/3/5/10，默认 5
+        sector: 可选，指定行业/概念名称（如 "光伏设备"），返回该行业的历史资金流
+    """
+    period_map = {1: "今日", 3: "3日", 5: "5日", 10: "10日"}
+    try:
+        if mode == "market":
+            df = _call_em(
+                ak.stock_market_fund_flow,
+                cache_key="market_fund_flow",
+                ttl=_TTL_FUND_FLOW,
+            )
+            if df is None or df.empty:
+                return "获取大盘资金流数据为空"
+            df = df.tail(60)
+            return _df_to_json(df)
+
+        elif mode in ("industry", "concept", "region"):
+            sector_type_map = {
+                "industry": "行业资金流",
+                "concept": "概念资金流",
+                "region": "地域资金流",
+            }
+            # 指定了具体行业/概念名称 → 返回该行业历史资金流
+            if sector:
+                if mode == "industry":
+                    df = _call_em(
+                        ak.stock_sector_fund_flow_hist,
+                        symbol=sector,
+                        cache_key=f"sector_hist:{sector}",
+                        ttl=_TTL_FUND_FLOW,
+                    )
+                else:
+                    df = _call_em(
+                        ak.stock_concept_fund_flow_hist,
+                        symbol=sector,
+                        cache_key=f"concept_hist:{sector}",
+                        ttl=_TTL_FUND_FLOW,
+                    )
+                if df is None or df.empty:
+                    return f"未找到 {sector} 的资金流数据"
+                return _df_to_json(df, max_rows=60)
+
+            # 未指定 → 返回板块排行
+            period = period_map.get(days, "5日")
+            sector_type = sector_type_map[mode]
+            df = _call_em(
+                ak.stock_sector_fund_flow_rank,
+                indicator=period,
+                sector_type=sector_type,
+                cache_key=f"sector_rank:{mode}:{period}",
+                ttl=_TTL_FUND_FLOW,
+            )
+            if df is None or df.empty:
+                return "获取资金流向数据为空"
+            return _df_to_json(df.head(30))
+
+        else:
+            return (
+                f"不支持的 mode '{mode}'，可选：market / industry / concept / region"
+            )
+    except Exception as e:
+        return f"获取资金流向失败：{e}"
+
+
+@mcp.tool()
+def get_stock_fund_flow(
+    symbol: str = None,
+    market: str = "sh",
+    period: str = "今日",
+) -> str:
+    """获取个股或全市场资金流排行。
+    数据来源：东财，包含主力/超大单/大单/中单/小单净流入及净占比。
+
+    - 仅传入 symbol → 返回该个股近 100 日资金流历史
+    - 仅传入 period → 返回全市场个股资金流排行（主力净流入排序）
+    - 两者都传 → 返回该个股在指定周期的资金流排行
+
+    Args:
+        symbol: 可选，6位股票代码，如 "600036"（招商银行）
+        market: 市场，沪 "sh" / 深 "sz" / 北 "bj"，默认 "sh"
+        period: 排行周期，"今日" / "3日" / "5日" / "10日"，默认 "今日"
     """
     try:
-        period_map = {1: "今日", 3: "3日", 5: "5日", 10: "10日"}
-        period = period_map.get(days, "5日")
-        df = ak.stock_sector_fund_flow_rank(indicator=period)
+        # 个股历史资金流
+        if symbol:
+            df = _call_em(
+                ak.stock_individual_fund_flow,
+                stock=symbol,
+                market=market,
+                cache_key=f"stock_fund:{symbol}:{market}",
+                ttl=_TTL_FUND_FLOW,
+            )
+            if df is None or df.empty:
+                return f"未找到股票 {symbol} 的资金流数据"
+            df = df.tail(60)
+            return _df_to_json(df, max_rows=60)
+
+        # 全市场资金流排行
+        period_map = {"今日": "今日", "3日": "3日", "5日": "5日", "10日": "10日"}
+        if period not in period_map:
+            return f"不支持的 period '{period}'，可选：今日 / 3日 / 5日 / 10日"
+        df = _call_em(
+            ak.stock_individual_fund_flow_rank,
+            indicator=period_map[period],
+            cache_key=f"stock_fund_rank:{period}",
+            ttl=_TTL_FUND_FLOW,
+        )
         if df is None or df.empty:
-            return "获取资金流向数据为空"
-        return _df_to_json(df.head(20))
+            return "获取资金流排行数据为空"
+        return _df_to_json(df.head(30))
     except Exception as e:
-        return f"获取行业资金流向失败：{e}"
+        return f"获取个股资金流失败：{e}"
+
+
+@mcp.tool()
+def get_main_fund_flow_rank(symbol: str = "全部股票") -> str:
+    """获取全市场主力净流入排名（今日/5日/10日）。
+    数据来源：东财，展示个股在多个周期的主力净流入占比和排名变化。
+
+    用于找出主力持续流入/流出的股票，辅助判断资金趋势。
+
+    Args:
+        symbol: 市场范围，默认 "全部股票"。可选：
+                "全部股票"、"沪深A股"、"沪市A股"、"科创板"、
+                "深市A股"、"创业板"、"沪市B股"、"深市B股"
+    """
+    try:
+        df = _call_em(
+            ak.stock_main_fund_flow,
+            symbol=symbol,
+            cache_key=f"main_fund_rank:{symbol}",
+            ttl=_TTL_FUND_FLOW,
+        )
+        if df is None or df.empty:
+            return f"未找到 {symbol} 的主力资金流数据"
+        cols = [c for c in ["序号", "代码", "名称", "最新价",
+                             "今日排行榜-主力净占比", "今日排行榜-今日涨跌",
+                             "5日排行榜-主力净占比", "5日排行榜-5日涨跌",
+                             "10日排行榜-主力净占比", "10日排行榜-10日涨跌",
+                             "所属板块"] if c in df.columns]
+        return _df_to_json(df[cols].head(30))
+    except Exception as e:
+        return f"获取主力资金流排名失败：{e}"
 
 
 # ── 概念板块 ────────────────────────────────────────
@@ -474,7 +722,12 @@ def get_concept_stocks(concept: str) -> str:
         concept: 概念名称，如 "光伏概念"、"新能源汽车"、"国产芯片"
     """
     try:
-        df = ak.stock_board_concept_cons_em(symbol=concept)
+        df = _call_em(
+            ak.stock_board_concept_cons_em,
+            symbol=concept,
+            cache_key=f"concept_stocks:{concept}",
+            ttl=_TTL_BOARD_STOCKS,
+        )
         if df is None or df.empty:
             raise ValueError("空结果")
         cols = [c for c in ["代码", "名称", "最新价", "涨跌幅"] if c in df.columns]
@@ -486,7 +739,11 @@ def get_concept_stocks(concept: str) -> str:
 def _fallback_concept_names(concept: str) -> str:
     """概念名称匹配失败时，返回候选名称供 Agent 重新调用。"""
     try:
-        all_df = ak.stock_board_concept_name_em()
+        all_df = _call_em(
+            ak.stock_board_concept_name_em,
+            cache_key="concept_names",
+            ttl=_TTL_BOARD_NAMES,
+        )
         all_names = all_df["板块名称"].tolist()
         candidates = _fuzzy_match(concept, all_names)
         return (
@@ -551,7 +808,12 @@ def get_stock_news(symbol: str) -> str:
         symbol: 6位股票代码，如 "600036"
     """
     try:
-        df = ak.stock_news_em(symbol=symbol)
+        df = _call_em(
+            ak.stock_news_em,
+            symbol=symbol,
+            cache_key=f"stock_news:{symbol}",
+            ttl=_TTL_NEWS,
+        )
         if df is None or df.empty:
             return f"未找到股票 {symbol} 的新闻"
         df = df[["发布时间", "新闻标题", "新闻内容"]].head(10).copy()
@@ -567,6 +829,7 @@ def get_stock_news(symbol: str) -> str:
 @mcp.tool()
 def compare_stock_performance(symbols: list[str], days: int = 30) -> str:
     """对比多只股票在指定时间段内的涨跌幅表现。
+    数据来源：新浪财经历史行情（前复权）。
     用于横向比较多个政策受益标的，找出表现最强/最弱的股票。
 
     Args:
@@ -574,19 +837,39 @@ def compare_stock_performance(symbols: list[str], days: int = 30) -> str:
         days: 对比最近 N 天，默认 30
     """
     try:
-        end = datetime.today().strftime("%Y%m%d")
-        start = (datetime.today() - timedelta(days=days)).strftime("%Y%m%d")
+        end_dt = datetime.today()
+        start_dt = end_dt - timedelta(days=days)
+        end_str = end_dt.strftime("%Y%m%d")
+        start_str = start_dt.strftime("%Y%m%d")
         results = []
         for sym in symbols[:6]:
             try:
-                df = ak.stock_zh_a_hist(
-                    symbol=sym, period="daily",
-                    start_date=start, end_date=end, adjust="qfq",
+                # 新浪接口需要市场前缀
+                if sym.startswith(("sh", "sz", "bj")):
+                    sina_sym = sym
+                elif sym.startswith("6"):
+                    sina_sym = "sh" + sym
+                elif sym.startswith(("0", "3")):
+                    sina_sym = "sz" + sym
+                else:
+                    sina_sym = "bj" + sym
+
+                df = ak.stock_zh_a_daily(
+                    symbol=sina_sym,
+                    start_date=start_str,
+                    end_date=end_str,
+                    adjust="qfq",
                 )
                 if df is None or df.empty:
                     continue
-                first_close = float(df["收盘"].iloc[0])
-                last_close = float(df["收盘"].iloc[-1])
+                # 日期列可能是时间戳，统一处理
+                if pd.api.types.is_numeric_dtype(df["date"]):
+                    df["date"] = pd.to_datetime(df["date"], unit="ms").dt.strftime("%Y-%m-%d")
+                else:
+                    df["date"] = pd.to_datetime(df["date"], format="%Y%m%d").dt.strftime("%Y-%m-%d")
+                # 取起始和最后有效行
+                first_close = float(df.iloc[0]["close"])
+                last_close = float(df.iloc[-1]["close"])
                 change_pct = round((last_close - first_close) / first_close * 100, 2)
                 results.append({
                     "代码": sym,
