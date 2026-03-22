@@ -7,6 +7,7 @@ AKShare 金融数据工具 — 通过 FastMCP 注册
 """
 
 import json
+import time
 from datetime import datetime, timedelta
 
 import akshare as ak
@@ -164,9 +165,68 @@ def get_market_overview() -> str:
 # ── 股价 / K 线 ────────────────────────────────────
 
 
+# ── 实时行情缓存（模块级，跨调用复用，5 分钟有效期）──
+_SPOT_CACHE = {"df": None, "ts": 0.0}
+_SPOT_TTL = 300  # 秒
+
+
+def _get_spot_df() -> pd.DataFrame:
+    """返回新浪全市场实时行情 DataFrame，带 5 分钟缓存。
+    同一 Agent 请求内多次查询个股实时行情，只在首次触发拉取。
+    """
+    now = time.time()
+    if _SPOT_CACHE["df"] is not None and (now - _SPOT_CACHE["ts"]) < _SPOT_TTL:
+        return _SPOT_CACHE["df"]
+
+    # 拉取全市场数据（约 30 秒）
+    df = ak.stock_zh_a_spot()
+    _SPOT_CACHE["df"] = df
+    _SPOT_CACHE["ts"] = now
+    return df
+
+
+@mcp.tool()
+def get_stock_realtime(symbol: str) -> str:
+    """获取 A 股个股实时行情（最新价、涨跌幅、成交量、今开/昨收/最高/最低）。
+    数据来源：新浪财经实时行情。内部实现 5 分钟缓存，同一请求内多次调用只拉取一次全市场数据。
+
+    注意：该接口返回全市场所有股票，单次拉取约 30 秒。
+    内部实现了 60 秒缓存：同一 Agent 请求内多次调用只拉取一次。
+
+    Args:
+        symbol: 6位股票代码，如 "600036"（招商银行）、"000001"（平安银行）
+    """
+    try:
+        df = _get_spot_df()
+        # 新浪代码格式：sh600036 / sz000001 / bj430017
+        candidates = [f"sh{symbol}", f"sz{symbol}", f"bj{symbol}"]
+        row = df[df["代码"].isin(candidates)]
+        if row.empty:
+            return f"未找到股票 {symbol}，请确认代码是否正确（沪市 sh / 深市 sz / 北交所 bj）"
+        r = row.iloc[0]
+        result = {
+            "代码": symbol,
+            "名称": r["名称"],
+            "最新价": float(r["最新价"]),
+            "涨跌额": float(r["涨跌额"]),
+            "涨跌幅(%)": round(float(r["涨跌幅"]), 2),
+            "今开": float(r["今开"]),
+            "昨收": float(r["昨收"]),
+            "最高": float(r["最高"]),
+            "最低": float(r["最低"]),
+            "成交量(手)": int(r["成交量"]) if pd.notna(r.get("成交量")) else 0,
+            "成交额(元)": int(r["成交额"]) if pd.notna(r.get("成交额")) else 0,
+            "时间": r.get("时间戳", ""),
+        }
+        return json.dumps(result, ensure_ascii=False)
+    except Exception as e:
+        return f"获取实时行情失败（{symbol}）：{e}"
+
+
 @mcp.tool()
 def get_stock_price(symbol: str, days: int = 30) -> str:
-    """获取 A 股个股历史日K数据（开盘/收盘/最高/最低/成交量/涨跌幅）。
+    """获取 A 股个股历史日K数据（开盘/收盘/最高/最低/成交量/换手率）。
+    数据来源：新浪财经历史行情（前复权）。
     用于查看某只股票的近期走势和价格变动。
 
     Args:
@@ -176,13 +236,39 @@ def get_stock_price(symbol: str, days: int = 30) -> str:
     try:
         end = datetime.today().strftime("%Y%m%d")
         start = (datetime.today() - timedelta(days=days)).strftime("%Y%m%d")
-        df = ak.stock_zh_a_hist(
-            symbol=symbol, period="daily",
-            start_date=start, end_date=end, adjust="qfq",
+        # 新浪接口需要市场前缀：沪 sh / 深 sz / 北 bj
+        if symbol.startswith(("sh", "sz", "bj")):
+            sina_symbol = symbol
+        elif symbol.startswith("6"):
+            sina_symbol = "sh" + symbol
+        elif symbol.startswith(("0", "3")):
+            sina_symbol = "sz" + symbol
+        else:
+            sina_symbol = "bj" + symbol
+        df = ak.stock_zh_a_daily(
+            symbol=sina_symbol,
+            start_date=start.replace("-", ""),
+            end_date=end.replace("-", ""),
+            adjust="qfq",
         )
         if df is None or df.empty:
             return f"未找到股票 {symbol} 的行情数据，请确认代码是否正确"
-        df = df[["日期", "开盘", "收盘", "最高", "最低", "成交量", "涨跌幅"]]
+        df = df[["date", "open", "close", "high", "low", "volume", "turnover"]].copy()
+        # 日期列可能是 timestamp（毫秒）或字符串，统一转 YYYY-MM-DD
+        if pd.api.types.is_numeric_dtype(df["date"]):
+            df["date"] = pd.to_datetime(df["date"], unit="ms").dt.strftime("%Y-%m-%d")
+        else:
+            df["date"] = pd.to_datetime(df["date"], format="%Y%m%d").dt.strftime("%Y-%m-%d")
+        # 计算涨跌幅
+        df["change_pct"] = df["close"].pct_change().round(4) * 100
+        df["change_pct"] = df["change_pct"].fillna(0)
+        # 换手率转百分比字符串
+        df["turnover"] = (df["turnover"] * 100).round(4)
+        df = df.rename(columns={
+            "date": "日期", "open": "开盘", "close": "收盘",
+            "high": "最高", "low": "最低", "volume": "成交量", "turnover": "换手率(%)",
+            "change_pct": "涨跌幅(%)",
+        })
         return _df_to_json(df)
     except Exception as e:
         return f"获取股价失败（{symbol}）：{e}"
@@ -193,18 +279,59 @@ def get_stock_price(symbol: str, days: int = 30) -> str:
 
 @mcp.tool()
 def get_stock_fundamental(symbol: str) -> str:
-    """获取个股基本面指标（PE、PB、ROE、营收、净利润等）。
+    """获取个股基本面指标（营收、净利润、ROE、每股收益等）。
+    数据来源：同花顺财务关键指标，按年度汇总。
     用于评估一只股票的估值水平和盈利能力，是政策受益分析的核心数据。
 
     Args:
         symbol: 6位股票代码，如 "600036"
     """
+    # 英文指标名 → 中文列名
+    METRIC_NAMES = {
+        "operating_income_total": "营收(元)",
+        "parent_holder_net_profit": "归母净利润(元)",
+        "basic_eps": "每股收益(元)",
+        "calc_per_net_assets": "每股净资产(元)",
+        "index_full_diluted_roe": "ROE(%)",
+        "index_weighted_avg_roe": "加权ROE(%)",
+        "deduct_net_profit_yoy_growth_ratio": "扣非净利增速(%)",
+        "calculate_operating_income_total_yoy_growth_ratio": "营收增速(%)",
+        "sale_net_interest_ratio": "销售净利率(%)",
+        "assets_debt_ratio": "资产负债率(%)",
+        "index_deduct_holder_net_profit": "扣非归母净利润(元)",
+        "per_undistributed_profits": "每股未分利润(元)",
+        "per_capital_reserve": "每股资本公积(元)",
+    }
     try:
-        df = ak.stock_a_indicator_lg(symbol=symbol)
+        df = ak.stock_financial_abstract_new_ths(
+            symbol=symbol, indicator="按年度"
+        )
         if df is None or df.empty:
             return f"未找到股票 {symbol} 的基本面数据"
-        # 取最新 4 个季度，限制返回行数
-        return _df_to_json(df.tail(4), max_rows=4)
+
+        # 长表 → 宽表：每年一行，每指标一列
+        pivot = df.pivot_table(
+            index="report_name", columns="metric_name", values="value", aggfunc="first"
+        )
+        # 只保留最近 4 年
+        pivot = pivot.tail(4)
+
+        # 选择关键指标并翻译列名
+        cols = [k for k in METRIC_NAMES if k in pivot.columns]
+        result = pivot[cols].rename(columns=METRIC_NAMES)
+
+        # 营收和净利润单位太大，转为亿元
+        for col in ["营收(元)", "归母净利润(元)", "扣非归母净利润(元)"]:
+            if col in result.columns:
+                result[col] = (result[col] / 1e8).round(2)
+                result.rename(columns={col: col.replace("(元)", "(亿元)")}, inplace=True)
+
+        # 限制小数位数
+        result = result.round(4)
+        result = result.reset_index()
+        result = result.rename(columns={"report_name": "报告期"})
+
+        return _df_to_json(result)
     except Exception as e:
         return f"获取基本面失败（{symbol}）：{e}"
 
