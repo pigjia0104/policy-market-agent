@@ -130,18 +130,53 @@ type SSEEvent =
 
 ## FastMCP 工具清单
 
-| 工具名 | 数据源 | 说明 |
-|--------|--------|------|
-| `search_policy_news` | Brave Search | 政策原文/解读/新闻 |
-| `search_financial_news` | Brave Search | 财经新闻 |
-| `get_stock_price` | AKShare | 实时/历史股价、K 线 |
-| `get_stock_fundamental` | AKShare | PE/PB/ROE/营收等 |
-| `get_industry_stocks` | AKShare | 行业成分股列表 |
-| `get_industry_fund_flow` | AKShare | 行业资金流向 |
-| `get_concept_stocks` | AKShare | 政策概念板块成分股 |
-| `get_macro_indicator` | AKShare | PMI/CPI/利率/社融 |
-| `get_stock_news` | AKShare | 个股近期新闻 |
-| `compare_stock_performance` | AKShare | 多股涨跌对比 |
+### Brave Search（2 个）
+
+| 工具名 | 说明 |
+|--------|------|
+| `search_policy_news` | 政策原文/解读/新闻 |
+| `search_financial_news` | 财经新闻 |
+
+### AKShare — 新浪接口（5 个，无并发风险）
+
+| 工具名 | AKShare 接口 | 说明 |
+|--------|-------------|------|
+| `get_index_realtime` | `stock_zh_index_spot_sina` | 大盘指数实时行情（5 分钟缓存） |
+| `get_index_price` | `stock_zh_index_daily` | 指数历史日K（支持 start_date/end_date） |
+| `get_stock_realtime` | `stock_zh_a_spot` | 个股实时行情（5 分钟缓存，全市场拉取） |
+| `get_stock_price` | `stock_zh_a_daily` | 个股历史日K（前复权） |
+| `compare_stock_performance` | `stock_zh_a_daily` | 多股涨跌对比 |
+
+### AKShare — 同花顺接口（1 个）
+
+| 工具名 | AKShare 接口 | 说明 |
+|--------|-------------|------|
+| `get_stock_fundamental` | `stock_financial_abstract_new_ths` | 个股基本面（年度财务指标，长表 pivot 转宽表） |
+
+### AKShare — 东财接口（6 个，均走 `_call_em` 保护）
+
+| 工具名 | AKShare 接口 | 说明 |
+|--------|-------------|------|
+| `get_industry_stocks` | `stock_board_industry_cons_em` | 行业成分股列表 |
+| `get_concept_stocks` | `stock_board_concept_cons_em` | 概念板块成分股 |
+| `get_fund_flow` | `stock_market_fund_flow` / `stock_sector_fund_flow_rank` / `stock_sector_fund_flow_hist` / `stock_concept_fund_flow_hist` | 大盘/行业/概念/地域资金流向 |
+| `get_stock_fund_flow` | `stock_individual_fund_flow` / `stock_individual_fund_flow_rank` | 个股资金流历史 + 全市场资金流排行 |
+| `get_main_fund_flow_rank` | `stock_main_fund_flow` | 主力净流入多周期排名 |
+| `get_stock_news` | `stock_news_em` | 个股近期新闻 |
+
+### AKShare — 交易所接口（1 个）
+
+| 工具名 | AKShare 接口 | 说明 |
+|--------|-------------|------|
+| `get_market_overview` | `stock_sse_summary` + `stock_szse_summary` | 沪深两市市场总貌 |
+
+### AKShare — 宏观数据（1 个，来源混杂）
+
+| 工具名 | 说明 |
+|--------|------|
+| `get_macro_indicator` | PMI/CPI/PPI/GDP/LPR/M2/社融/进出口（11 种指标） |
+
+**工具总计：16 个**（2 Brave + 14 AKShare）
 
 ---
 
@@ -187,6 +222,55 @@ class Message:
 
 ---
 
+## 东财接口保护机制
+
+东财（eastmoney）接口高频并发容易被封 IP，所有东财调用统一走 `_call_em()` 函数：
+
+```
+_call_em(fn, *args, cache_key=..., ttl=..., max_retries=2, **kwargs)
+  1. 查 TTL 缓存 → 命中直接返回
+  2. 全局速率限制（threading.Lock + 0.6s 最小间隔）
+  3. 失败自动重试（最多 2 次，指数退避 1.5s / 3.0s）
+  4. 成功后写缓存
+```
+
+**缓存 TTL 分级：**
+| 数据类型 | TTL | 常量 |
+|---------|-----|------|
+| 行业/概念名称列表 | 1 小时 | `_TTL_BOARD_NAMES` |
+| 行业/概念成分股 | 30 分钟 | `_TTL_BOARD_STOCKS` |
+| 资金流向数据 | 5 分钟 | `_TTL_FUND_FLOW` |
+| 个股新闻 | 3 分钟 | `_TTL_NEWS` |
+
+**新浪接口也有模块级缓存**（与东财保护独立）：
+- `_get_index_spot_df()`：指数实时行情，5 分钟
+- `_get_spot_df()`：个股实时行情（全市场 ~30s 拉取），5 分钟
+
+---
+
+## 已知问题与踩坑记录
+
+1. **DMXAPI base_url 不含 `/v1`**：Anthropic SDK 自动追加 `/v1`，
+   base_url 设为 `https://www.dmxapi.cn`，不要写 `https://www.dmxapi.cn/v1`
+
+2. **AKShare API 改名**：`stock_a_lg_indicator` → `stock_a_indicator_lg`，
+   需关注 AKShare 版本更新的 breaking changes
+
+3. **新浪 `stock_zh_a_daily` 日期列为毫秒时间戳**：
+   需 `pd.to_datetime(df["date"], unit="ms")` 转换
+
+4. **新浪 `stock_zh_a_spot` 全市场拉取约 30 秒**：
+   必须用模块级缓存避免重复拉取
+
+5. **Brave Search 国内需代理**：通过 `HTTP_PROXY` 环境变量 + httpx proxy 参数
+
+6. **FastMCP 3.x `@mcp.tool()` 装饰器**：注册同步函数，FastMCP 自动线程池执行
+
+7. **`full_log` 序列化**：Anthropic SDK 返回的 `response.content` 是 SDK 对象，
+   需 `block.model_dump()` 转为可序列化 dict
+
+---
+
 ## 系统 Prompt 核心约束（待在 prompts.py 完整实现）
 
 ```
@@ -205,18 +289,18 @@ class Message:
 
 ## 任务清单
 
-### Milestone 1 — 核心链路
-- [ ] #1  初始化项目结构（当前任务）
-- [ ] #2  FastMCP 工具层（AKShare）
-- [ ] #3  FastMCP 工具层（Brave Search）
-- [ ] #4  Agent 系统 Prompt 设计
-- [ ] #5  Agent ReAct 推理循环
-- [ ] #6  输出 formatter（数据→可视化事件）
-- [ ] #7  FastAPI + SSE 接口（无鉴权版）
-- [ ] #8  React 基础对话 UI
-- [ ] #9  ✓ Milestone 1 联调
+### Milestone 1 — 核心链路（已完成）
+- [x] #1  初始化项目结构
+- [x] #2  FastMCP 工具层（AKShare）
+- [x] #3  FastMCP 工具层（Brave Search）
+- [x] #4  Agent 系统 Prompt 设计
+- [x] #5  Agent ReAct 推理循环
+- [x] #6  输出 formatter（数据→可视化事件）
+- [x] #7  FastAPI + SSE 接口（无鉴权版）
+- [x] #8  React 基础对话 UI
+- [x] #9  ✓ Milestone 1 联调
 
-### Milestone 2 — 用户系统
+### Milestone 2 — 用户系统（已回滚，待重新实现）
 - [ ] #10 数据库模型（User/Conversation/Message）
 - [ ] #11 JWT 注册/登录接口
 - [ ] #12 对话历史 CRUD 接口

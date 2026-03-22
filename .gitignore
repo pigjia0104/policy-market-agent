@@ -33,3 +33,13 @@ Thumbs.db
 
 # 日志
 *.log
+
+# Claude Code
+.claude/
+
+# 临时测试文件
+test_*.json
+akshare_interfaces.txt
+
+# 前端 lock 文件（用 npm ci 重建）
+frontend/package-lock.json
