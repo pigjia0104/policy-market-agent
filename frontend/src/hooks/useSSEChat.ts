@@ -1,7 +1,7 @@
 import { useCallback, useRef } from "react";
 import { useChatStore, type SSEEvent } from "../store";
 
-const API_URL = import.meta.env.VITE_API_URL + "/api/chat";
+const API_URL = "/api/chat";
 
 /**
  * SSE 流式对话 hook。

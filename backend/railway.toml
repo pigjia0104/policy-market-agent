@@ -1,6 +1,0 @@
-[railway]
-entrypoint = "Dockerfile"
-
-[deploy]
-healthcheckPath = "/health"
-healthcheckInterval = 30

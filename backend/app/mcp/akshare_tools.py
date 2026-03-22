@@ -34,27 +34,56 @@ def _fuzzy_match(name: str, candidates: list[str], top_k: int = 8) -> list[str]:
     return matched[:top_k] if matched else candidates[:top_k]
 
 
+# ── 指数实时行情缓存（模块级，跨调用复用，5 分钟有效期）──
+_INDEX_SPOT_CACHE = {"df": None, "ts": 0.0}
+_INDEX_SPOT_TTL = 300  # 秒
+
+
+def _get_index_spot_df() -> pd.DataFrame:
+    """返回新浪全市场指数实时行情 DataFrame，带 5 分钟缓存。
+    同一 Agent 请求内多次查询指数实时行情，只在首次触发拉取。
+    """
+    now = time.time()
+    if _INDEX_SPOT_CACHE["df"] is not None and (now - _INDEX_SPOT_CACHE["ts"]) < _INDEX_SPOT_TTL:
+        return _INDEX_SPOT_CACHE["df"]
+
+    df = ak.stock_zh_index_spot_sina()
+    _INDEX_SPOT_CACHE["df"] = df
+    _INDEX_SPOT_CACHE["ts"] = now
+    return df
+
+
 # ── 大盘指数实时行情 ─────────────────────────────────
 
 
 @mcp.tool()
-def get_index_realtime() -> str:
+def get_index_realtime(symbols: list[str] = None) -> str:
     """获取主要大盘指数的实时行情（涨跌幅、点位、成交量）。
+    数据来源：新浪财经指数实时行情。内部实现 5 分钟缓存，同一请求内多次调用只拉取一次全市场数据。
+
     用于判断大盘整体走势，是政策市场分析的第一步。
 
-    返回：上证指数、沪深300、创业板指、科创50、上证50、深证成指
+    Args:
+        symbols: 可选，指数代码列表。默认返回常见宽基指数（上证/沪深300/创业板等）。
+                 支持传入 Sina 格式代码，如 ["sh000001", "sz399006"]。
     """
     try:
-        df = ak.stock_zh_index_spot_sina()
-        # 常见宽基指数
-        targets = {
-            "上证指数": "sh000001",
-            "深证成指": "sz399001",
-            "沪深300": "sh000300",
-            "创业板指": "sz399006",
-            "科创50": "sh000688",
-            "上证50": "sh000016",
-        }
+        df = _get_index_spot_df()
+
+        # 默认宽基指数
+        if not symbols:
+            targets = {
+                "上证指数": "sh000001",
+                "深证成指": "sz399001",
+                "沪深300": "sh000300",
+                "创业板指": "sz399006",
+                "科创50": "sh000688",
+                "上证50": "sh000016",
+            }
+        else:
+            # 用户指定代码
+            targets = {code: code for code in symbols}
+
         rows = []
         for name, code in targets.items():
             row = df[df["代码"] == code]
@@ -62,14 +91,19 @@ def get_index_realtime() -> str:
                 r = row.iloc[0]
                 rows.append({
                     "名称": name,
+                    "代码": code,
                     "最新价": float(r["最新价"]),
                     "涨跌幅(%)": round(float(r["涨跌幅"]), 2),
                     "涨跌额": round(float(r["涨跌额"]), 2),
+                    "今开": float(r["今开"]),
+                    "最高": float(r["最高"]),
+                    "最低": float(r["最低"]),
                     "成交量(手)": int(r["成交量"]) if pd.notna(r.get("成交量")) else 0,
                     "成交额(元)": int(r["成交额"]) if pd.notna(r.get("成交额")) else 0,
+                    "昨收": float(r["昨收"]),
                 })
         if not rows:
-            return "未能获取大盘指数实时数据"
+            return "未能获取大盘指数实时数据，请检查代码是否正确"
         return json.dumps(rows, ensure_ascii=False)
     except Exception as e:
         return f"获取大盘指数实时行情失败：{e}"
@@ -79,43 +113,80 @@ def get_index_realtime() -> str:
 
 
 @mcp.tool()
-def get_index_price(symbol: str = "上证指数", days: int = 30) -> str:
+def get_index_price(
+    symbol: str = "上证指数",
+    start_date: str = None,
+    end_date: str = None,
+    days: int = 30,
+) -> str:
     """获取 A 股主要指数的历史日K数据（开盘/收盘/最高/最低/涨跌幅）。
+    数据来源：新浪财经指数历史行情。
     用于分析大盘或行业指数的历史走势，判断趋势方向。
+
+    该接口返回全部历史数据，服务端按日期参数进行本地过滤。
 
     Args:
         symbol: 指数名称，默认 "上证指数"。常用可选：
                 "上证指数"、"沪深300"、"创业板指"、"科创50"、
                 "上证50"、"深证成指"、"中小100"、"中证500"、
                 "中证1000"、"中证2000"
-        days: 查询最近 N 个交易日，默认 30
+        start_date: 可选，起始日期，格式 "YYYY-MM-DD"，如 "2024-01-01"。
+                    不传则默认取最近 days 个交易日。
+        end_date: 可选，结束日期，格式 "YYYY-MM-DD"，如 "2024-12-31"。
+                  不传则默认取到最新交易日。
+        days: 当 start_date 未指定时，取最近 N 个交易日，默认 30。
     """
-    # 名称 → 东财代码（不用市场前缀）
+    # 名称 → Sina 代码格式
     code_map = {
-        "上证指数": "000001",
-        "深证成指": "399001",
-        "沪深300": "000300",
-        "创业板指": "399006",
-        "科创50": "000688",
-        "上证50": "000016",
-        "中小100": "399005",
-        "中证500": "000905",
-        "中证1000": "000852",
-        "中证2000": "399301",
+        "上证指数": "sh000001",
+        "深证成指": "sz399001",
+        "沪深300": "sh000300",
+        "创业板指": "sz399006",
+        "科创50": "sh000688",
+        "上证50": "sh000016",
+        "中小100": "sz399005",
+        "中证500": "sh000905",
+        "中证1000": "sh000852",
+        "中证2000": "sz399301",
     }
-    code = code_map.get(symbol)
-    if code is None:
+    sina_code = code_map.get(symbol)
+    if sina_code is None:
         return f"不支持的指数 '{symbol}'，可选：{list(code_map.keys())}"
 
     try:
-        end = datetime.today().strftime("%Y%m%d")
-        start = (datetime.today() - timedelta(days=days)).strftime("%Y%m%d")
-        df = ak.index_zh_a_hist(symbol=code, period="daily", start_date=start, end_date=end)
+        df = ak.stock_zh_index_daily(symbol=sina_code)
         if df is None or df.empty:
             return f"未找到指数 {symbol} 的历史数据"
-        cols = ["日期", "开盘", "收盘", "最高", "最低", "成交量", "成交额", "涨跌幅", "涨跌额"]
-        available = [c for c in cols if c in df.columns]
-        return _df_to_json(df[available])
+
+        # 确保日期列是 datetime 类型以便过滤
+        df["date"] = pd.to_datetime(df["date"])
+        df = df.sort_values("date")
+
+        # 按日期范围截取
+        if start_date:
+            start_dt = pd.to_datetime(start_date)
+            df = df[df["date"] >= start_dt]
+        else:
+            # 无起始日期 → 取最近 N 个交易日
+            df = df.tail(days)
+
+        if end_date:
+            end_dt = pd.to_datetime(end_date)
+            df = df[df["date"] <= end_dt]
+
+        if df.empty:
+            return f"指数 {symbol} 在指定日期范围内无数据"
+
+        # 计算涨跌幅
+        df["change_pct"] = df["close"].pct_change().round(4) * 100
+        df["change_pct"] = df["change_pct"].fillna(0)
+        df["date"] = df["date"].dt.strftime("%Y-%m-%d")
+        df = df.rename(columns={
+            "date": "日期", "open": "开盘", "close": "收盘",
+            "high": "最高", "low": "最低", "volume": "成交量",
+            "change_pct": "涨跌幅(%)",
+        })
+        return _df_to_json(df)
     except Exception as e:
         return f"获取指数历史行情失败（{symbol}）：{e}"
 
